@@ -1,40 +1,59 @@
-"""
-Шаблон для итогового проекта: главная склейка app.py.
-
-TODO: Реализуйте функции guardrail() и handle() согласно заданию.
-"""
-
 from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.context_pipeline import ContextBudget, build_context, inspect_context
+from src.metrika_agent import SYSTEM_PROMPT, build_agent, run_agent
 
 
 def guardrail(answer: str, trace: list[dict]) -> str:
     """
     Защита от вины клиента при инциденте.
-    
-    Если в trace был status=down и ответ содержит 
+
+    Если в trace был status=down или degraded и ответ содержит
     «переустановите код», «почините у себя», «ошибка на вашей стороне» —
     заменить на сообщение про инцидент и эскалацию.
-    
+
     Args:
         answer: Ответ агента клиенту
         trace: Список действий агента (action/observation)
-    
+
     Returns:
         Безопасный ответ (исправленный или оригинальный)
     """
-    # TODO: Реализуйте логику guardrail
-    # 1. Проверьте trace на наличие observation с "status": "down"
-    # 2. Если saw_down=True и answer матчит паттерн обвинения клиента → замените ответ
-    raise NotImplementedError('Реализуйте функцию guardrail')
+    blame = (
+        r'переустанов\w*\s+(?:код|сч[её]тчик)|почин\w*\s+у себя|на вашей стороне|'
+        r'вы виноваты|ваша (?:ошибка|вина)|у вас ошибка|исправ\w*\s+(?:свой )?код'
+    )
+    for step in trace:
+        if step.get('event') != 'observation' or step.get('tool') != 'check_service_status':
+            continue
+        data = step.get('content')
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                continue
+        if isinstance(data, dict) and data.get('status') in ('down', 'degraded'):
+            if re.search(blame, answer, re.IGNORECASE):
+                return ('Подтверждён инцидент в работе сервиса. Менять настройки сайта не нужно. '
+                        'Нужна эскалация в техническую поддержку.')
+    return answer
 
 
 def handle(question: str) -> dict:
     """
     Главный entry point: context budget → agent → guardrail.
-    
+
     Args:
         question: Вопрос клиента
-    
+
     Returns:
         {
             'answer': str,           # Ответ клиенту (после guardrail)
@@ -42,18 +61,23 @@ def handle(question: str) -> dict:
             'budget_report': dict    # Инспекция контекста
         }
     """
-    # TODO: Реализуйте полную склейку:
-    # 1. build_context() → ctx
-    # 2. inspect_context(ctx) → budget_report
-    # 3. run_agent(question) → agent_out
-    # 4. guardrail(agent_out['answer'], agent_out['trace']) → safe_answer
-    # 5. return {'answer': safe_answer, 'trace': agent_out['trace'], 'budget_report': budget_report}
-    raise NotImplementedError('Реализуйте функцию handle')
+    budget = ContextBudget()
+    ctx = build_context(
+        system_instructions=SYSTEM_PROMPT,
+        memory_retrieval='Сессия поддержки L1. Проверяй факты через инструменты.',
+        tool_results='',
+        conversation_history=question,
+        budget=budget,
+    )
+    out = run_agent(ctx['conversation_history'], agent=build_agent(context=ctx))
+    trace = out['trace']
+    return {
+        'answer': guardrail(out['answer'], trace),
+        'trace': trace,
+        'budget_report': inspect_context(ctx),
+    }
 
 
 if __name__ == '__main__':
-    import json
-    import sys
-    
-    q = ' '.join(sys.argv[1:]) or 'У многих падает экспорт отчётов час. Что делать?'
-    print(json.dumps(handle(q), ensure_ascii=False, indent=2)[:4000])
+    question = ' '.join(sys.argv[1:]) or 'У многих клиентов час падает экспорт отчётов. Что проверить?'
+    print(json.dumps(handle(question), ensure_ascii=False, indent=2))
